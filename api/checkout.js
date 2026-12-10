@@ -42,6 +42,51 @@ function normalizeItems(body) {
   return [];
 }
 
+// Etsy is the source of truth for stock. Before taking payment, ask the
+// inventory app (Railway) whether every item is still for sale on Etsy right
+// now. Set INVENTORY_URL and INVENTORY_API_KEY in Vercel to turn this on.
+// Once on, if the check can't be done the sale is refused: better a retry
+// than selling a piece that's already gone.
+async function checkStock(items) {
+  const url = process.env.INVENTORY_URL;
+  const key = process.env.INVENTORY_API_KEY;
+  if (!url || !key) {
+    console.warn('Stock check is off: INVENTORY_URL / INVENTORY_API_KEY not set');
+    return { ok: true };
+  }
+  const unavailable = { ok: false, message: "We couldn't confirm stock just now. Please try again in a minute, or buy on Etsy." };
+  if (items.some(i => !/^\d+$/.test(String(i.productId)))) {
+    return { ok: false, message: 'Something in your cart is no longer available. Please remove it and try again.' };
+  }
+  try {
+    const r = await fetch(`${url.replace(/\/$/, '')}/api/stock-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ items: items.map(i => ({ productId: i.productId, quantity: i.quantity })) }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) {
+      console.error('Stock check failed:', r.status, await r.text());
+      return unavailable;
+    }
+    const data = await r.json();
+    if (data.ok) return { ok: true };
+    const soldOut = data.items.filter(i => !i.ok);
+    const names = soldOut.map(i => {
+      const title = (items.find(x => String(x.productId) === String(i.productId)) || {}).title || 'An item';
+      return i.available > 0 ? `${title} (only ${i.available} left)` : `${title} (sold out)`;
+    });
+    return {
+      ok: false,
+      soldOut: soldOut.map(i => i.productId),
+      message: `Sorry, this just sold out: ${names.join('; ')}. Please remove it from your cart.`,
+    };
+  } catch (err) {
+    console.error('Stock check error:', err);
+    return unavailable;
+  }
+}
+
 module.exports = async (req, res) => {
   // CORS headers
   res.setHeader('Access-Control-Allow-Origin', 'https://themoonpenguinshop.com');
@@ -64,6 +109,11 @@ module.exports = async (req, res) => {
     }
     if (items.some(i => !i.title || !i.price)) {
       return res.status(400).json({ error: 'Each item needs a title and price' });
+    }
+
+    const stock = await checkStock(items);
+    if (!stock.ok) {
+      return res.status(409).json({ error: stock.message, soldOut: stock.soldOut || [] });
     }
 
     const line_items = items.map(item => ({
@@ -127,6 +177,8 @@ module.exports = async (req, res) => {
       }],
       metadata: {
         product_ids: items.map(i => i.productId).join(','),
+        // id:quantity pairs; the inventory app reads these to take the sale off Etsy's stock.
+        cart: items.map(i => `${i.productId}:${i.quantity}`).join(',').slice(0, 500),
         product_titles: items.map(i => i.title).join(' | ').slice(0, 500),
         item_count: String(items.length),
       },
