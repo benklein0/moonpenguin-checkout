@@ -79,7 +79,7 @@ async function checkStock(items) {
     return {
       ok: false,
       soldOut: soldOut.map(i => i.productId),
-      message: `Sorry, this just sold out: ${names.join('; ')}. Please remove it from your cart.`,
+      message: `Sorry, this just sold out: ${names.join("; ")}.`,
     };
   } catch (err) {
     console.error('Stock check error:', err);
