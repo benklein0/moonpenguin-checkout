@@ -87,6 +87,13 @@ async function checkStock(items) {
   }
 }
 
+// Which platform sent the buyer, as reported by the site. It comes from the
+// browser, so keep only short, plain values.
+function cleanTag(value, fallback) {
+  const tag = String(value || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 40);
+  return tag || fallback;
+}
+
 module.exports = async (req, res) => {
   // CORS headers
   res.setHeader('Access-Control-Allow-Origin', 'https://themoonpenguinshop.com');
@@ -129,6 +136,12 @@ module.exports = async (req, res) => {
       },
       quantity: item.quantity,
     }));
+
+    const attribution = (req.body && req.body.attribution) || {};
+    const tags = {
+      source: cleanTag(attribution.source, 'direct'),
+      campaign: cleanTag(attribution.campaign, 'none'),
+    };
 
     const sessionConfig = {
       payment_method_types: ['card'],
@@ -181,7 +194,10 @@ module.exports = async (req, res) => {
         cart: items.map(i => `${i.productId}:${i.quantity}`).join(',').slice(0, 500),
         product_titles: items.map(i => i.title).join(' | ').slice(0, 500),
         item_count: String(items.length),
+        ...tags,
       },
+      // Copied onto the payment too, so it shows on the order in the Stripe Dashboard.
+      payment_intent_data: { metadata: tags },
     };
 
     if (SALES_TAX_ENABLED) {
