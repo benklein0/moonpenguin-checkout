@@ -14,6 +14,11 @@ const CANCEL_URL = 'https://themoonpenguinshop.com/shop.html';
 
 const INTERNATIONAL_SHIPPING_COST = 2200; // $22.00 in cents
 
+// US orders under $35 pay $6 shipping; $35 and up ships free. The site's cart
+// (docs/cart.js in TheMoonPenguinShop) shows the same rule, so change both.
+const US_SHIPPING_COST = 600;
+const US_FREE_SHIPPING_MINIMUM = 3500;
+
 // Sales tax requires Stripe Tax to be configured in the Stripe Dashboard first
 // (origin address + tax registrations for wherever you have nexus). Until then,
 // leave ENABLE_SALES_TAX unset/false so checkout keeps working normally.
@@ -137,6 +142,10 @@ module.exports = async (req, res) => {
       quantity: item.quantity,
     }));
 
+    // Item total before any promo code, in cents.
+    const subtotal = line_items.reduce((sum, li) => sum + li.price_data.unit_amount * li.quantity, 0);
+    const usShippingIsFree = subtotal >= US_FREE_SHIPPING_MINIMUM;
+
     const attribution = (req.body && req.body.attribution) || {};
     const tags = {
       source: cleanTag(attribution.source, 'direct'),
@@ -161,8 +170,8 @@ module.exports = async (req, res) => {
         {
           shipping_rate_data: {
             type: 'fixed_amount',
-            fixed_amount: { amount: 0, currency: 'usd' },
-            display_name: 'US Addresses Only: Free Shipping',
+            fixed_amount: { amount: usShippingIsFree ? 0 : US_SHIPPING_COST, currency: 'usd' },
+            display_name: usShippingIsFree ? 'US Addresses Only: Free Shipping' : 'US Addresses Only: Standard Shipping',
             delivery_estimate: {
               minimum: { unit: 'business_day', value: 3 },
               maximum: { unit: 'business_day', value: 7 },
