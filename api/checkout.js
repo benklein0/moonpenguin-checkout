@@ -5,10 +5,14 @@
 //   New (cart):   { items: [{ title, price, image, productId, quantity }, ...] }
 //   Legacy (single item, kept for backward compatibility with older callers
 //   like test-checkout.html): { title, price, image, productId }
+//
+// The browser may still send title, price, and image. Checkout ignores those
+// and charges the live Etsy listing price for each productId. See lib/etsyPrice.js.
+// Set ETSY_KEYSTRING and ETSY_SHARED_SECRET in Vercel before this goes live.
 
 const Stripe = require('stripe');
+const { lookupTrustedItems } = require('../lib/etsyPrice');
 
-const stripe = Stripe(process.env.STRIPE_SECRET_KEY);
 const SUCCESS_URL = 'https://themoonpenguinshop.com/success.html';
 const CANCEL_URL = 'https://themoonpenguinshop.com/shop.html';
 
@@ -24,23 +28,33 @@ const US_FREE_SHIPPING_MINIMUM = 3500;
 // leave ENABLE_SALES_TAX unset/false so checkout keeps working normally.
 const SALES_TAX_ENABLED = process.env.ENABLE_SALES_TAX === 'true';
 
+let stripeClient;
+function getStripe() {
+  if (!stripeClient) stripeClient = Stripe(process.env.STRIPE_SECRET_KEY);
+  return stripeClient;
+}
+
+function parseProductId(value) {
+  const id = String(value == null ? '' : value).trim();
+  return /^\d+$/.test(id) ? id : null;
+}
+
+function parseQuantity(value) {
+  const quantity = parseInt(value, 10);
+  return Number.isFinite(quantity) && quantity > 0 ? quantity : 1;
+}
+
 function normalizeItems(body) {
   if (Array.isArray(body.items) && body.items.length > 0) {
     return body.items.map(item => ({
-      title: item.title,
-      price: item.price,
-      image: item.image,
-      productId: item.productId,
-      quantity: Math.max(1, parseInt(item.quantity, 10) || 1),
+      productId: parseProductId(item && item.productId),
+      quantity: parseQuantity(item && item.quantity),
     }));
   }
-  // Legacy single-item shape
-  if (body.title && body.price) {
+  // Legacy single-item shape. Title and price from the browser are ignored.
+  if (body.productId != null && body.productId !== '') {
     return [{
-      title: body.title,
-      price: body.price,
-      image: body.image,
-      productId: body.productId,
+      productId: parseProductId(body.productId),
       quantity: 1,
     }];
   }
@@ -119,16 +133,25 @@ module.exports = async (req, res) => {
     if (items.length === 0) {
       return res.status(400).json({ error: 'Missing required fields' });
     }
-    if (items.some(i => !i.title || !i.price)) {
-      return res.status(400).json({ error: 'Each item needs a title and price' });
+    if (items.some(i => !i.productId)) {
+      return res.status(409).json({
+        error: 'Something in your cart is no longer available. Please remove it and try again.',
+        soldOut: [],
+      });
     }
 
-    const stock = await checkStock(items);
+    const priced = await lookupTrustedItems(items);
+    if (!priced.ok) {
+      return res.status(priced.status || 409).json({ error: priced.message, soldOut: priced.soldOut || [] });
+    }
+    const trustedItems = priced.items;
+
+    const stock = await checkStock(trustedItems);
     if (!stock.ok) {
       return res.status(409).json({ error: stock.message, soldOut: stock.soldOut || [] });
     }
 
-    const line_items = items.map(item => ({
+    const line_items = trustedItems.map(item => ({
       price_data: {
         currency: 'usd',
         product_data: {
@@ -136,13 +159,14 @@ module.exports = async (req, res) => {
           images: item.image ? [item.image] : [],
           description: 'Handmade by TheMoonPenguinShop, made by hand in Westport, CT',
         },
-        unit_amount: Math.round(item.price * 100),
+        unit_amount: item.unitAmount,
         ...(SALES_TAX_ENABLED ? { tax_behavior: 'exclusive' } : {}),
       },
       quantity: item.quantity,
     }));
 
-    // Item total before any promo code, in cents.
+    // Item total before any promo code, in cents. Uses the Etsy price, not
+    // whatever the browser sent, so the free-shipping threshold cannot be gamed.
     const subtotal = line_items.reduce((sum, li) => sum + li.price_data.unit_amount * li.quantity, 0);
     const usShippingIsFree = subtotal >= US_FREE_SHIPPING_MINIMUM;
 
@@ -198,11 +222,11 @@ module.exports = async (req, res) => {
         optional: true,
       }],
       metadata: {
-        product_ids: items.map(i => i.productId).join(','),
+        product_ids: trustedItems.map(i => i.productId).join(','),
         // id:quantity pairs; the inventory app reads these to take the sale off Etsy's stock.
-        cart: items.map(i => `${i.productId}:${i.quantity}`).join(',').slice(0, 500),
-        product_titles: items.map(i => i.title).join(' | ').slice(0, 500),
-        item_count: String(items.length),
+        cart: trustedItems.map(i => `${i.productId}:${i.quantity}`).join(',').slice(0, 500),
+        product_titles: trustedItems.map(i => i.title).join(' | ').slice(0, 500),
+        item_count: String(trustedItems.length),
         ...tags,
       },
       // Copied onto the payment too, so it shows on the order in the Stripe Dashboard.
@@ -213,7 +237,7 @@ module.exports = async (req, res) => {
       sessionConfig.automatic_tax = { enabled: true };
     }
 
-    const session = await stripe.checkout.sessions.create(sessionConfig);
+    const session = await getStripe().checkout.sessions.create(sessionConfig);
 
     res.status(200).json({ sessionId: session.id });
   } catch (err) {
@@ -221,3 +245,6 @@ module.exports = async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 };
+
+module.exports.normalizeItems = normalizeItems;
+module.exports.checkStock = checkStock;
